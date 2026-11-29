@@ -1098,6 +1098,26 @@ def _is_h5105_name(name: str) -> bool:
     return name is not None and "H5105" in name
 
 
+# H5100/H5101/H5102/H5104 advertise under key 0x0001 like the H5105, but use a
+# packed 3-byte temp/humidity value at bytes [2:5] and battery at byte [5].
+_H510X_RE = re.compile(r"H510[0-4]")
+
+
+def _is_h510x_name(name: str) -> bool:
+    return name is not None and bool(_H510X_RE.search(name))
+
+
+# macOS (CoreBluetooth) reports per-host UUIDs instead of MAC addresses, so the
+# MAC-prefix filter can never match there. Fall back to Govee's name pattern.
+_GOVEE_NAME_RE = re.compile(r"^(GVH|Govee_H|GV)5(07[45]|10[0-5]|179)")
+
+
+def _is_supported_device(addr: str, name: str) -> bool:
+    if addr.upper()[0:9] in _ALL_MAC_PREFIXES:
+        return True
+    return ":" not in addr and name is not None and bool(_GOVEE_NAME_RE.match(name))
+
+
 class Alias():
 
     _KNOWN_DEVICES_FILE = ".known_govees"
@@ -1144,6 +1164,7 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
       0x8801  → H5179 format
     """
     found_devices = []
+    reported = set()
 
     def decode_5074(bytes) -> 'tuple[float, float, int]':
         temperatureC, relHumidity = struct.unpack("<hh", bytes[1:5])
@@ -1168,7 +1189,7 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
                 found_devices.append(addr)
                 LOGGER.debug(f"Found {addr} ({name})")
 
-        if not name or prefix not in _ALL_MAC_PREFIXES:
+        if not name or not _is_supported_device(addr, name):
             if name and progress:
                 progress(len(found_devices))
             return
@@ -1176,8 +1197,10 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
         if mac_filter and addr.upper() != mac_filter.upper():
             return
 
-        if unique and addr in found_devices[:-1]:
+        if unique and addr in reported:
             return
+        if unique:
+            reported.add(addr)
 
         humidityOffset = 0.0
         temperatureOffset = 0.0
@@ -1185,7 +1208,19 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
             humidityOffset = alias.aliases[addr][1] or 0.0
             temperatureOffset = alias.aliases[addr][2] or 0.0
 
-        if has_h5105 and _is_h5105_name(name):
+        if has_h5105 and _is_h510x_name(name):
+            adv_bytes = mfg[GoveeH5105.H5105_MFG_KEY]
+            LOGGER.debug(f"{addr} ({name}): H510x advertisement({MyLogger.hexstr(adv_bytes)})")
+            if len(adv_bytes) < 6:
+                return
+            measurement = Measurement.from_bytes(
+                bytes=adv_bytes[2:5],
+                humidityOffset=humidityOffset, temperatureOffset=temperatureOffset)
+            if measurement is None:
+                return
+            consumer(addr, name, adv_bytes[5], measurement)
+
+        elif has_h5105 and _is_h5105_name(name):
             adv_bytes = mfg[GoveeH5105.H5105_MFG_KEY]
             LOGGER.debug(f"{addr} ({name}): H5105 advertisement({MyLogger.hexstr(adv_bytes)})")
             if len(adv_bytes) < 6:
