@@ -580,10 +580,20 @@ class GoveeThermometerHygrometer(BleakClient):
 
     async def requestDeviceName(self) -> str:
         LOGGER.info(f"{self.address}: request device name")
-        name = await self.read_gatt_char_as_str(uuid=GoveeThermometerHygrometer.UUID_NAME)
+        try:
+            name = await self.read_gatt_char_as_str(uuid=GoveeThermometerHygrometer.UUID_NAME)
+        except Exception as e:
+            # macOS CoreBluetooth hides the GAP service (0x2a00); fall back to
+            # the advertised name set by the caller.
+            LOGGER.debug(f"{self.address}: GAP device name not available ({e})")
+            name = None
         LOGGER.info(f"{self.address}: received device name: {name}")
-        self.deviceName = name or self.deviceName
-        if "H5075" in self.deviceName:
+        self.deviceName = name or self.deviceName or ""
+        name = self.deviceName
+        if _is_h510x_name(name):
+            self.manufacturer = "Govee"
+            self.model = _H510X_RE.search(name).group(0)
+        elif "H5075" in self.deviceName:
             self.manufacturer = name[0:2]
             self.model = name[2:7]
         elif "H5074" in self.deviceName or "H5179" in self.deviceName:
@@ -966,9 +976,15 @@ class GoveeH5105(BleakClient):
         if not self._session_key:
             raise RuntimeError("Auth handshake required before downloadHistory()")
 
-        records: 'list[Measurement]' = []
+        # Each DATA notification starts with the "minutes ago" of its first
+        # record; the following records count down one minute each. Key
+        # records by that value so timestamps are right even if the download
+        # is cut short or notifications arrive out of order.
+        records: 'dict[int, Measurement]' = {}
         done_event = asyncio.Event()
         expected_notifications = [None]
+        notify_count = [0]
+        keepalive_cmd = bytes([0xaa, 0x01])
         now = datetime.now()
 
         async def _on_data(_, raw: bytearray) -> None:
@@ -978,14 +994,17 @@ class GoveeH5105(BleakClient):
             for i in range(6):
                 pos = 2 + i * 3
                 chunk = data[pos:pos + 3]
-                if chunk == b'\xff\xff\xff':
+                minutes_ago = offset - i
+                if chunk == b'\xff\xff\xff' or minutes_ago < 1:
                     continue
                 m = Measurement.from_bytes(bytes=chunk)
                 if m:
-                    records.append(m)
-                    if len(records) >= n_samples:
-                        done_event.set()
-                        return
+                    records[minutes_ago] = m
+            notify_count[0] += 1
+            # Protocol: send a keep-alive every ~75 notifications.
+            if notify_count[0] % 75 == 0:
+                asyncio.ensure_future(
+                    self.write_gatt_char_encrypted(GoveeH5105.UUID_COMMAND, keepalive_cmd))
             if offset <= 6:
                 done_event.set()
 
@@ -1001,33 +1020,20 @@ class GoveeH5105(BleakClient):
         await self.start_notify(GoveeH5105.UUID_DATA, _on_data)
         await self.start_notify(GoveeH5105.UUID_COMMAND, _on_command)
 
-        start_minutes = min(n_samples + 10, 0xffff)
+        start_minutes = max(1, min(n_samples, 0xffff))
         cmd = bytes([0x33, 0x01,
                      (start_minutes >> 8) & 0xff, start_minutes & 0xff,
                      0x00, 0x01])
         await self.write_gatt_char_encrypted(GoveeH5105.UUID_COMMAND, cmd)
 
-        notify_count = [0]
-        keepalive_cmd = bytes([0xaa, 0x01])
-
-        async def _keepalive_loop():
-            while not done_event.is_set():
-                await asyncio.sleep(5.0)
-                notify_count[0] += 1
-                if notify_count[0] % 75 == 0:
-                    await self.write_gatt_char_encrypted(GoveeH5105.UUID_COMMAND, keepalive_cmd)
-
-        keepalive_task = asyncio.ensure_future(_keepalive_loop())
+        # Observed throughput is ~25 records/s; allow generous headroom so
+        # full-memory downloads aren't truncated.
+        timeout = 60.0 + start_minutes / 10.0
         try:
-            await asyncio.wait_for(done_event.wait(), timeout=120.0)
+            await asyncio.wait_for(done_event.wait(), timeout=timeout)
         except asyncio.TimeoutError:
-            LOGGER.warning(f"{self.address}: history download timed out after 120s")
-        finally:
-            keepalive_task.cancel()
-            try:
-                await keepalive_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            LOGGER.warning(f"{self.address}: history download timed out after "
+                           f"{timeout:.0f}s; returning {len(records)} records received")
 
         for uuid in [GoveeH5105.UUID_DATA, GoveeH5105.UUID_COMMAND]:
             try:
@@ -1035,12 +1041,12 @@ class GoveeH5105(BleakClient):
             except Exception:
                 pass
 
-        records.reverse()
-        for i, m in enumerate(records):
-            m.timestamp = datetime.fromtimestamp(
-                now.timestamp() - (len(records) - 1 - i) * 60)
-
-        return records[:n_samples]
+        result = []
+        for minutes_ago in sorted(records, reverse=True):
+            m = records[minutes_ago]
+            m.timestamp = datetime.fromtimestamp(now.timestamp() - minutes_ago * 60)
+            result.append(m)
+        return result
 
     def __str__(self) -> str:
         s: 'list[str]' = []
@@ -1098,6 +1104,26 @@ def _is_h5105_name(name: str) -> bool:
     return name is not None and "H5105" in name
 
 
+# H5100/H5101/H5102/H5104 advertise under key 0x0001 like the H5105, but use a
+# packed 3-byte temp/humidity value at bytes [2:5] and battery at byte [5].
+_H510X_RE = re.compile(r"H510[0-4]")
+
+
+def _is_h510x_name(name: str) -> bool:
+    return name is not None and bool(_H510X_RE.search(name))
+
+
+# macOS (CoreBluetooth) reports per-host UUIDs instead of MAC addresses, so the
+# MAC-prefix filter can never match there. Fall back to Govee's name pattern.
+_GOVEE_NAME_RE = re.compile(r"^(GVH|Govee_H|GV)5(07[45]|10[0-5]|179)")
+
+
+def _is_supported_device(addr: str, name: str) -> bool:
+    if addr.upper()[0:9] in _ALL_MAC_PREFIXES:
+        return True
+    return ":" not in addr and name is not None and bool(_GOVEE_NAME_RE.match(name))
+
+
 class Alias():
 
     _KNOWN_DEVICES_FILE = ".known_govees"
@@ -1125,7 +1151,10 @@ class Alias():
     def resolve(self, label: str) -> str:
         if label.upper()[0:9] in _ALL_MAC_PREFIXES:
             return label
-        macs = [a for a in self.aliases if self.aliases[a][0].startswith(label)]
+        # macOS CoreBluetooth device UUID
+        if re.fullmatch(r"[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}", label):
+            return label
+        macs =[a for a in self.aliases if self.aliases[a][0].startswith(label)]
         return macs[0] if macs else None
 
 
@@ -1144,6 +1173,7 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
       0x8801  → H5179 format
     """
     found_devices = []
+    reported = set()
 
     def decode_5074(bytes) -> 'tuple[float, float, int]':
         temperatureC, relHumidity = struct.unpack("<hh", bytes[1:5])
@@ -1168,7 +1198,7 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
                 found_devices.append(addr)
                 LOGGER.debug(f"Found {addr} ({name})")
 
-        if not name or prefix not in _ALL_MAC_PREFIXES:
+        if not name or not _is_supported_device(addr, name):
             if name and progress:
                 progress(len(found_devices))
             return
@@ -1176,8 +1206,10 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
         if mac_filter and addr.upper() != mac_filter.upper():
             return
 
-        if unique and addr in found_devices[:-1]:
+        if unique and addr in reported:
             return
+        if unique:
+            reported.add(addr)
 
         humidityOffset = 0.0
         temperatureOffset = 0.0
@@ -1185,7 +1217,19 @@ async def _scan_all(consumer, duration: int = 20, unique: bool = True,
             humidityOffset = alias.aliases[addr][1] or 0.0
             temperatureOffset = alias.aliases[addr][2] or 0.0
 
-        if has_h5105 and _is_h5105_name(name):
+        if has_h5105 and _is_h510x_name(name):
+            adv_bytes = mfg[GoveeH5105.H5105_MFG_KEY]
+            LOGGER.debug(f"{addr} ({name}): H510x advertisement({MyLogger.hexstr(adv_bytes)})")
+            if len(adv_bytes) < 6:
+                return
+            measurement = Measurement.from_bytes(
+                bytes=adv_bytes[2:5],
+                humidityOffset=humidityOffset, temperatureOffset=temperatureOffset)
+            if measurement is None:
+                return
+            consumer(addr, name, adv_bytes[5], measurement)
+
+        elif has_h5105 and _is_h5105_name(name):
             adv_bytes = mfg[GoveeH5105.H5105_MFG_KEY]
             LOGGER.debug(f"{addr} ({name}): H5105 advertisement({MyLogger.hexstr(adv_bytes)})")
             if len(adv_bytes) < 6:
@@ -1419,21 +1463,34 @@ async def historical_data(label: str, start: str, end: str, _json: bool = False)
         return
 
     LOGGER.info(f"{mac}: scanning for advertisement to detect model...")
-    name, _battery, _adv = await _scan_one(mac=mac)
+    name, _battery, _adv = await _scan_one(mac=mac, timeout=60)
 
-    if _is_h5105_name(name):
-        # H5105: --start is a sample count, --end is ignored
+    if _is_h5105_name(name) or _is_h510x_name(name):
+        # H5105 / H510x: encrypted protocol; --start is minutes back, --end is ignored
         n_samples = parseTimeStr(start) if start else 60
-        device = GoveeH5105(mac)
-        try:
-            await device.connect()
-            await device._auth_handshake()
-            records = await device.downloadHistory(n_samples)
-        except Exception as e:
-            LOGGER.error(f"{mac}: history download failed: {e}")
-            records = []
-        finally:
-            await device.disconnect()
+        records = []
+        # These sensors advertise intermittently. Connect using a freshly
+        # discovered BLEDevice (rather than a bare address, which makes
+        # bleak run its own short scan) and retry a few times.
+        for attempt in range(5):
+            ble_device = await BleakScanner.find_device_by_address(mac, timeout=60)
+            if ble_device is None:
+                LOGGER.warning(f"{mac}: not seen while scanning (attempt {attempt + 1}/5)")
+                continue
+            device = GoveeH5105(ble_device)
+            try:
+                await device.connect()
+                await device._auth_handshake()
+                records = await device.downloadHistory(n_samples)
+                break
+            except Exception as e:
+                LOGGER.warning(f"{mac}: history download attempt {attempt + 1}/5 failed: "
+                               f"{type(e).__name__}: {e}")
+            finally:
+                try:
+                    await device.disconnect()
+                except Exception:
+                    pass
 
         if not records:
             print(f"No history records received from {mac}.", file=sys.stderr)
@@ -1448,6 +1505,7 @@ async def historical_data(label: str, start: str, end: str, _json: bool = False)
         # H507x / H5179: --start and --end are time window expressions
         try:
             device = GoveeThermometerHygrometer(mac)
+            device.deviceName = name
             await device.connect()
             await device.requestDeviceName()
             device_type = device.model
@@ -1565,7 +1623,7 @@ def arg_parse(args: 'list[str]') -> dict:
                         help='request historical data. Device model is detected automatically. '
                              'For H5074/H5075/H5179: use --start/--end as time expressions '
                              '(e.g. 0:10 = last 10 minutes). '
-                             'For H5105: --start is a sample count (e.g. 60 = last 60 minutes).',
+                             'For H5100-H5105: --start is a sample count (e.g. 60 = last 60 minutes).',
                         action='store_true')
     parser.add_argument('--start', metavar="<hhh:mm|N>",
                         help='H507x/H5179: start of time window (e.g. 480:00, max. 20 days); '
